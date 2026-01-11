@@ -3,7 +3,7 @@ pub mod builder;
 
 pub use alloy_network::*;
 
-use crate::fillers::SeismicGasFiller;
+use crate::fillers::{SeismicElementsFiller, SeismicGasFiller};
 use alloy_consensus::{SignableTransaction, TxEnvelope, TxType, TypedTransaction};
 use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
 use alloy_provider::fillers::{
@@ -46,7 +46,13 @@ impl Network for SeismicReth {
 impl RecommendedFillers for SeismicReth {
     type RecommendedFillers = JoinFill<
         SeismicGasFiller,
-        JoinFill<BlobGasFiller, JoinFill<NonceFiller<SimpleNonceManager>, ChainIdFiller>>,
+        JoinFill<
+            BlobGasFiller,
+            JoinFill<
+                NonceFiller<SimpleNonceManager>,
+                JoinFill<ChainIdFiller, SeismicElementsFiller>,
+            >,
+        >,
     >;
 
     fn recommended_fillers() -> Self::RecommendedFillers {

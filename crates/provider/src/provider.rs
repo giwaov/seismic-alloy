@@ -1,5 +1,5 @@
 //! Seismic provider for HTTP requests
-use alloy_network::TransactionBuilder;
+use alloy_network::{primitives::HeaderResponse, BlockResponse, TransactionBuilder};
 use alloy_primitives::Bytes;
 use alloy_provider::{
     fillers::{FillProvider, JoinFill, RecommendedFillers, WalletFiller},
@@ -8,13 +8,16 @@ use alloy_provider::{
 };
 use alloy_rpc_client::RpcClient;
 use alloy_transport::{TransportErrorKind, TransportResult};
-use seismic_alloy_consensus::TxSeismicElements;
+use seismic_alloy_consensus::{InputDecryptionElements, TxSeismicElements};
 use seismic_alloy_network::{
     foundry::SeismicFoundry, seismic_network::SeismicNetwork, wallet::SeismicWallet, SeismicReth,
 };
 use std::ops::Deref;
 
 use crate::SeismicProviderExt;
+
+/// Number of blocks in the future when a seismic transaction expires
+const BLOCKS_WINDOW: u64 = 100;
 
 /// Seismic middleware for encrypting transactions and decrypting responses
 /// Impliments [`SeismicProviderExt`] trait
@@ -34,6 +37,24 @@ where
     pub(crate) fn new(inner: P) -> Self {
         Self { inner, _network: std::marker::PhantomData }
     }
+
+    /// Extract legacy transaction fields from a transaction builder
+    /// All fields must be present (fillers should have run first)
+    fn get_tx_metadata<B>(
+        builder: &B,
+    ) -> TransportResult<seismic_alloy_consensus::TxSeismicMetadata>
+    where
+        B: TransactionBuilder<N>,
+        B: InputDecryptionElements,
+    {
+        let sender = builder
+            .from()
+            .ok_or_else(|| TransportErrorKind::custom_str("Sender address is required for encryption"))?;
+
+        builder.metadata(sender).map_err(|e| {
+            TransportErrorKind::custom_str(&format!("Error creating metadata: {:?}", e))
+        })
+    }
 }
 
 /// Implement the Provider trait for the SeismicProvider
@@ -42,6 +63,8 @@ where
 impl<N: SeismicNetwork, P> Provider<N> for SeismicProvider<N, P>
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
     P: SeismicProviderExt<N>,
     RootProvider<N>: SeismicProviderExt<N>,
 {
@@ -54,21 +77,52 @@ where
         mut tx: SendableTx<N>,
     ) -> TransportResult<PendingTransactionBuilder<N>> {
         if let Some(mut builder) = tx.as_mut_builder() {
-            if self.should_encrypt_input(builder) {
+            // Skip encryption if transaction already has seismic_elements (already encrypted)
+            let already_encrypted = N::get_seismic_elements(builder).is_some();
+            if !already_encrypted && self.should_encrypt_input(builder) {
                 let network_pk = self.get_tee_pubkey().await.map_err(|e| {
                     TransportErrorKind::custom_str(&format!(
                         "Error getting tee pubkey from server: {:?}",
                         e
                     ))
                 })?;
+
+                // Get recent block hash and number for anti-replay protection
+                let block_number = self.get_block_number().await.map_err(|e| {
+                    TransportErrorKind::custom_str(&format!(
+                        "Error getting block number: {:?}",
+                        e
+                    ))
+                })?;
+                let block = self.get_block_by_number(block_number.into()).await.map_err(|e| {
+                    TransportErrorKind::custom_str(&format!(
+                        "Error getting block: {:?}",
+                        e
+                    ))
+                })?;
+                let block = block.ok_or_else(|| {
+                    TransportErrorKind::custom_str("Block not found")
+                })?;
+                let recent_block_hash = block.header().hash();
+
                 let encryption_keypair = TxSeismicElements::get_rand_encryption_keypair();
                 let seismic_elements = TxSeismicElements::default()
                     .with_encryption_pubkey(encryption_keypair.public_key())
-                    .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce());
+                    .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce())
+                    .with_message_version(0)
+                    .with_recent_block_hash(recent_block_hash)
+                    .with_expires_at_block(block_number + BLOCKS_WINDOW)
+                    .with_signed_read(false);
 
-                // Encrypt using recipient's public key and generated private key
+                // Set seismic elements first so we can create metadata
+                N::set_seismic_elements(&mut builder, seismic_elements);
+
+                // Create metadata for encryption (transaction should already be filled by FillProvider)
+                let tx_metadata = Self::get_tx_metadata(builder)?;
+
+                // Encrypt using network's public key and client's private key
                 let plaintext_input = N::get_request_input(builder).unwrap();
-                let encrypted_input = seismic_elements
+                let encrypted_input = tx_metadata
                     .client_encrypt(&plaintext_input, &network_pk, &encryption_keypair.secret_key())
                     .map_err(|e| {
                         TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
@@ -76,7 +130,6 @@ where
 
                 N::set_request_input(builder, encrypted_input)
                     .map_err(|_| TransportErrorKind::custom_str("Error setting encrypted input"))?;
-                N::set_seismic_elements(&mut builder, seismic_elements);
             }
         }
         let res = self.inner.send_transaction_internal(tx).await;
@@ -89,6 +142,8 @@ where
 impl<N: SeismicNetwork, P> SeismicProviderExt<N> for SeismicProvider<N, P>
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
     P: SeismicProviderExt<N>,
     RootProvider<N>: SeismicProviderExt<N>,
 {
@@ -101,24 +156,53 @@ where
                 e
             ))
         })?;
+
+        // Get recent block hash and number for anti-replay protection
+        let block_number = self.get_block_number().await.map_err(|e| {
+            TransportErrorKind::custom_str(&format!(
+                "Error getting block number: {:?}",
+                e
+            ))
+        })?;
+        let block = self.get_block_by_number(block_number.into()).await.map_err(|e| {
+            TransportErrorKind::custom_str(&format!(
+                "Error getting block: {:?}",
+                e
+            ))
+        })?;
+        let block = block.ok_or_else(|| {
+            TransportErrorKind::custom_str("Block not found")
+        })?;
+        let recent_block_hash = block.header().hash();
+
         let encryption_keypair = TxSeismicElements::get_rand_encryption_keypair();
         let seismic_elements = TxSeismicElements::default()
             .with_encryption_pubkey(encryption_keypair.public_key())
-            .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce());
+            .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce())
+            .with_message_version(0)
+            .with_recent_block_hash(recent_block_hash)
+            .with_expires_at_block(block_number + BLOCKS_WINDOW)
+            .with_signed_read(true);
 
-        // Encrypt using recipient's public key and generated private key
-        tx = match tx {
+        // Encrypt using network's public key and client's private key
+        let tx_metadata = match tx {
             SendableTx::Builder(mut builder) => {
+                // Set seismic elements first so we can create metadata
+                N::set_seismic_elements(&mut builder, seismic_elements);
+
+                // Create metadata for encryption (transaction should already be filled by FillProvider)
+                let tx_metadata = Self::get_tx_metadata(&builder)?;
+
                 let plaintext_input = N::get_request_input(&builder).unwrap();
-                let encrypted_input = seismic_elements
+                let encrypted_input = tx_metadata
                     .client_encrypt(&plaintext_input, &network_pk, &encryption_keypair.secret_key())
                     .map_err(|e| {
                         TransportErrorKind::custom_str(&format!("Error encrypting input: {:?}", e))
                     })?;
 
                 TransactionBuilder::<N>::set_input(&mut builder, encrypted_input);
-                N::set_seismic_elements(&mut builder, seismic_elements);
-                SendableTx::Builder(builder)
+                tx = SendableTx::Builder(builder);
+                tx_metadata
             }
             SendableTx::Envelope(_) => {
                 return TransportResult::Err(
@@ -133,8 +217,8 @@ where
         // delegate to inner provider (e.g., FillProvider, RootProvider, etc.) and make rpc call
         let encrypted_output = self.inner.seismic_call(tx).await?;
 
-        // decrypt the output
-        let decrypted_output = seismic_elements
+        // decrypt the output using network's public key and client's private key
+        let decrypted_output = tx_metadata
             .client_decrypt(&encrypted_output, &network_pk, &encryption_keypair.secret_key())
             .map_err(|e| {
                 TransportErrorKind::custom_str(&format!(
@@ -155,6 +239,8 @@ pub(crate) struct SeismicLayer;
 impl<N: SeismicNetwork, P> ProviderLayer<P, N> for SeismicLayer
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
     P: SeismicProviderExt<N>,
     RootProvider<N>: SeismicProviderExt<N>,
 {
@@ -170,24 +256,26 @@ where
 type SeismicRecFillers<N> = <N as RecommendedFillers>::RecommendedFillers;
 
 /// Seismic provider type alias for signed provider
-pub type SeismicSignedProviderInner<N> = SeismicProvider<
+/// Layer order: FillProvider (fills tx) -> SeismicProvider (encrypts) -> RootProvider (sends)
+pub type SeismicSignedProviderInner<N> = FillProvider<
+    JoinFill<SeismicRecFillers<N>, WalletFiller<SeismicWallet<N>>>,
+    SeismicProvider<N, RootProvider<N>>,
     N,
-    FillProvider<
-        JoinFill<SeismicRecFillers<N>, WalletFiller<SeismicWallet<N>>>,
-        RootProvider<N>,
-        N,
-    >,
 >;
 
 /// Seismic signed provider
 #[derive(Debug, Clone)]
 pub struct SeismicSignedProvider<N: SeismicNetwork>(SeismicSignedProviderInner<N>)
 where
-    N::UnsignedTx: Send + Sync;
+    N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse;
 
 impl<N: SeismicNetwork> SeismicSignedProvider<N>
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
     RootProvider<N>: SeismicProviderExt<N>,
 {
     /// Creates a new seismic signed provider
@@ -198,10 +286,11 @@ where
         );
 
         // Build and return the provider
+        // Layer order matters: FillProvider fills tx first, then SeismicProvider encrypts
         let inner = ProviderBuilder::<_, _, N>::default()
             .network::<N>()
-            .layer(SeismicLayer {})
             .layer(tx_filler_layer)
+            .layer(SeismicLayer {})
             .connect_client(RpcClient::new_http(url));
 
         Self(inner)
@@ -209,18 +298,23 @@ where
 }
 
 /// Seismic unsigned provider type alias
+/// Layer order: FillProvider (fills tx) -> SeismicProvider (encrypts) -> RootProvider (sends)
 pub type SeismicUnsignedProviderInner<N> =
-    SeismicProvider<N, FillProvider<JoinFill<Identity, SeismicRecFillers<N>>, RootProvider<N>, N>>;
+    FillProvider<JoinFill<Identity, SeismicRecFillers<N>>, SeismicProvider<N, RootProvider<N>>, N>;
 
 /// Seismic unsigned provider
 #[derive(Debug, Clone)]
 pub struct SeismicUnsignedProvider<N: SeismicNetwork>(SeismicUnsignedProviderInner<N>)
 where
-    N::UnsignedTx: Send + Sync;
+    N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse;
 
 impl<N: SeismicNetwork> SeismicUnsignedProvider<N>
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
     RootProvider<N>: SeismicProviderExt<N>,
 {
     /// Creates a new Seismic unsigned provider (defaults to HTTP connection via `new_http`)
@@ -237,8 +331,8 @@ where
 
         let inner = ProviderBuilder::<_, _, N>::default()
             .network::<N>()
-            .layer(SeismicLayer {})
             .layer(tx_filler_layer)
+            .layer(SeismicLayer {})
             .connect_client(RpcClient::new_http(url));
 
         Self(inner)
@@ -251,8 +345,8 @@ where
 
         let inner = ProviderBuilder::<_, _, N>::default()
             .network::<N>()
-            .layer(SeismicLayer {})
             .layer(tx_filler_layer)
+            .layer(SeismicLayer {})
             .connect_ws(WsConnect::new(url))
             .await
             .unwrap();
@@ -276,6 +370,8 @@ where
 impl<N: SeismicNetwork> Deref for SeismicSignedProvider<N>
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
 {
     type Target = SeismicSignedProviderInner<N>;
 
@@ -287,6 +383,8 @@ where
 impl<N: SeismicNetwork> Deref for SeismicUnsignedProvider<N>
 where
     N::UnsignedTx: Send + Sync,
+    N::TransactionRequest: InputDecryptionElements,
+    N::BlockResponse: BlockResponse,
 {
     type Target = SeismicUnsignedProviderInner<N>;
 
@@ -323,6 +421,8 @@ pub fn sfoundry_unsigned_provider(url: reqwest::Url) -> SeismicUnsignedProvider<
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use super::*;
     use crate::test_utils::{ContractTestContext, ISeismicCounter};
     use alloy_network::{ReceiptResponse, TransactionBuilder};
@@ -333,6 +433,7 @@ mod tests {
     use alloy_signer_local::PrivateKeySigner;
     use alloy_sol_types::SolEvent;
     use futures_util::StreamExt;
+    use reqwest::Url;
     use seismic_alloy_consensus::{SeismicReceiptEnvelope, TxSeismic};
     use seismic_alloy_network::foundry::builder::seismic_foundry_tx_builder;
 
@@ -441,9 +542,10 @@ mod tests {
     async fn test_send_seismic_transaction() {
         let plaintext = ContractTestContext::get_deploy_input_plaintext();
         let anvil = Anvil::at(SANVIL_PATH).spawn();
+        let endpoint_url = Url::from_str("http://localhost:8545").unwrap();
         let wallet = get_wallet(&anvil);
         let provider =
-            SeismicSignedProvider::<SeismicFoundry>::new(wallet.clone(), anvil.endpoint_url());
+            SeismicSignedProvider::<SeismicFoundry>::new(wallet.clone(), endpoint_url);
 
         // testing send transaction
         let tx =
@@ -455,24 +557,17 @@ mod tests {
         let code = provider.get_code_at(contract_address).await.unwrap();
         assert_eq!(code, ContractTestContext::get_code());
 
-        let network_pk = provider.get_tee_pubkey().await.unwrap();
-        let encryption_keypair = TxSeismicElements::get_rand_encryption_keypair();
-        let elements = TxSeismicElements::default()
-            .with_encryption_pubkey(encryption_keypair.public_key())
-            .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce());
-
+        // Send a seismic transaction - explicitly set the transaction type to seismic
         let tx_input = ContractTestContext::get_set_number_input_plaintext();
-        let encrypted_input = elements
-            .client_encrypt(&tx_input, &network_pk, &encryption_keypair.secret_key())
-            .unwrap();
-
         let mut tx = seismic_foundry_tx_builder()
-            .with_input(encrypted_input)
+            .with_input(tx_input)
             .with_kind(TxKind::Call(contract_address))
             .into();
-        tx.inner.transaction_type = Some(TxSeismic::TX_TYPE);
-        tx.seismic_elements = Some(elements);
 
+        // Set transaction type to seismic - this tells the provider to encrypt and fill seismic_elements
+        tx.inner.transaction_type = Some(TxSeismic::TX_TYPE);
+
+        // The provider will automatically fill nonce and seismic_elements, then encrypt
         let pending_tx = provider.send_transaction(tx.into()).await.unwrap();
         let receipt = pending_tx.get_receipt().await.unwrap();
 
@@ -490,7 +585,7 @@ mod tests {
         let plaintext = ContractTestContext::get_deploy_input_plaintext();
         let anvil = Anvil::at(SANVIL_PATH).block_time(2).spawn();
         let wallet = get_wallet(&anvil);
-        let provider = SeismicSignedProvider::<SeismicFoundry>::new(wallet, anvil.endpoint_url());
+        let provider = SeismicSignedProvider::<SeismicFoundry>::new(wallet.clone(), anvil.endpoint_url());
         let ws_provider =
             SeismicUnsignedProvider::<SeismicFoundry>::new_ws(anvil.ws_endpoint_url()).await;
 
@@ -515,7 +610,21 @@ mod tests {
             .with_encryption_nonce(TxSeismicElements::get_rand_encryption_nonce());
 
         let tx_input_set_number = ContractTestContext::get_set_number_input_plaintext();
-        let encrypted_input = elements
+
+        // Create metadata for encryption
+        use seismic_alloy_consensus::{TxSeismicMetadata, TxLegacyFields};
+        let tx_metadata = TxSeismicMetadata {
+            sender: wallet.default_signer().address(),
+            legacy_fields: TxLegacyFields {
+                chain_id: anvil.chain_id(),
+                nonce: 0,
+                to: TxKind::Call(contract_address),
+                value: alloy_primitives::U256::ZERO,
+            },
+            seismic_elements: elements.clone(),
+        };
+
+        let encrypted_input = tx_metadata
             .client_encrypt(&tx_input_set_number, &network_pk, &encryption_keypair.secret_key())
             .unwrap();
 
@@ -533,7 +642,20 @@ mod tests {
 
         // increment number
         let tx_input_increment_number = ContractTestContext::get_increment_input_plaintext();
-        let encrypted_input = elements
+
+        // Reuse same metadata with updated nonce
+        let tx_metadata_increment = TxSeismicMetadata {
+            sender: wallet.default_signer().address(),
+            legacy_fields: TxLegacyFields {
+                chain_id: anvil.chain_id(),
+                nonce: 1,
+                to: TxKind::Call(contract_address),
+                value: alloy_primitives::U256::ZERO,
+            },
+            seismic_elements: elements.clone(),
+        };
+
+        let encrypted_input = tx_metadata_increment
             .client_encrypt(
                 &tx_input_increment_number,
                 &network_pk,

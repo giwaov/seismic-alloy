@@ -8,9 +8,7 @@ use alloy_provider::{
 };
 use alloy_rpc_client::NoParams;
 use alloy_transport::{TransportErrorKind, TransportResult};
-use seismic_alloy_network::{
-    foundry::SeismicFoundry, seismic_network::SeismicNetwork, SeismicReth,
-};
+use seismic_alloy_network::seismic_network::SeismicNetwork;
 use seismic_enclave::secp256k1::PublicKey;
 use std::str::FromStr;
 
@@ -28,8 +26,7 @@ where
     }
 
     /// Whether the input data should be encrypted
-    /// If it's not a seismic tx, don't encrypt.
-    /// If it is, only encrypt if it's non-empty
+    /// Only encrypt if the transaction type is explicitly set to seismic AND has non-empty input
     fn should_encrypt_input<B: TransactionBuilder<N>>(&self, tx: &B) -> bool {
         if !N::is_seismic_tx_type(tx.output_tx_type()) {
             return false;
@@ -68,8 +65,8 @@ where
     }
 }
 
-impl SeismicProviderExt<SeismicReth> for RootProvider<SeismicReth> {}
-impl SeismicProviderExt<SeismicFoundry> for RootProvider<SeismicFoundry> {}
+// Blanket implementation for all SeismicNetworks
+impl<N: SeismicNetwork> SeismicProviderExt<N> for RootProvider<N> where N::UnsignedTx: Send + Sync {}
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -79,18 +76,6 @@ where
     F: TxFiller<N>,
     P: Provider<N>,
     N::UnsignedTx: Send + Sync,
-    RootProvider<N>: SeismicProviderExt<N>,
 {
-    async fn seismic_call(&self, tx: SendableTx<N>) -> TransportResult<Bytes> {
-        // Fill the transaction
-        let builder = tx.as_builder().unwrap().clone();
-
-        let built_tx = self.fill(builder).await?;
-
-        // self.inner is not public for FillProvider.
-        // However, for our use cases, self.inner is the RootProvider,
-        // so we get it this hacky way
-        let inner = self.root();
-        SeismicProviderExt::seismic_call(inner, built_tx).await
-    }
+    // No override - use default implementation
 }

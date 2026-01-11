@@ -19,6 +19,7 @@ use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
 use alloy_provider::fillers::{
     BlobGasFiller, ChainIdFiller, JoinFill, NonceFiller, RecommendedFillers,
 };
+use crate::fillers::SeismicElementsFiller;
 use alloy_rpc_types_eth::AccessList;
 use alloy_serde::WithOtherFields;
 use envelope::SeismicFoundryTxEnvelope;
@@ -66,8 +67,13 @@ impl Network for SeismicFoundry {
 
 // TODO: unclear if this is correct
 impl RecommendedFillers for SeismicFoundry {
-    type RecommendedFillers =
-        JoinFill<SeismicGasFiller, JoinFill<BlobGasFiller, JoinFill<NonceFiller, ChainIdFiller>>>;
+    type RecommendedFillers = JoinFill<
+        SeismicGasFiller,
+        JoinFill<
+            BlobGasFiller,
+            JoinFill<NonceFiller, JoinFill<ChainIdFiller, SeismicElementsFiller>>,
+        >,
+    >;
 
     fn recommended_fillers() -> Self::RecommendedFillers {
         Default::default()
@@ -196,6 +202,12 @@ impl TransactionBuilder<SeismicFoundry> for SeismicTransactionRequest {
 
     #[doc(alias = "output_transaction_type")]
     fn output_tx_type(&self) -> AnyTxType {
+        // If transaction_type is explicitly set, use that
+        if let Some(tx_type) = self.inner.transaction_type {
+            return AnyTxType(tx_type);
+        }
+
+        // Otherwise use the preferred type
         match self.inner.preferred_type() {
             TxType::Legacy => AnyTxType(LEGACY_TX_TYPE_ID),
             TxType::Eip1559 => AnyTxType(EIP1559_TX_TYPE_ID),

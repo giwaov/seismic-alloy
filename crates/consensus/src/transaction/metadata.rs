@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, Bytes, ChainId, TxKind, U256};
 use alloy_rlp::Encodable;
-use secp256k1::SecretKey;
+use secp256k1::{PublicKey, SecretKey};
 
 use super::seismic::TxSeismicElements;
 
@@ -73,6 +73,27 @@ impl TxSeismicMetadata {
         ciphertext: &Bytes,
     ) -> Result<Vec<u8>, anyhow::Error> {
         self.seismic_elements.decrypt(secret_key, ciphertext, self)
+    }
+
+    /// client encrypt: encrypts using network's public key and client's secret key
+    /// The client's public key (corresponding to client_sk) should be in seismic_elements
+    pub fn client_encrypt(
+        &self,
+        plaintext: &Bytes,
+        network_pk: &PublicKey,
+        client_sk: &SecretKey,
+    ) -> Result<Bytes, anyhow::Error> {
+        self.seismic_elements.client_encrypt(plaintext, network_pk, client_sk, self)
+    }
+
+    /// client decrypt: decrypts using network's public key and client's secret key
+    pub fn client_decrypt(
+        &self,
+        ciphertext: &Bytes,
+        network_pk: &PublicKey,
+        client_sk: &SecretKey,
+    ) -> Result<Bytes, anyhow::Error> {
+        self.seismic_elements.client_decrypt(ciphertext, network_pk, client_sk, self)
     }
 
     #[cfg(test)]

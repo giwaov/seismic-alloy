@@ -1,6 +1,6 @@
 //! Seismic network types
 pub mod fillers;
-pub use crate::fillers::SeismicGasFiller;
+pub use crate::fillers::{SeismicElementsFiller, SeismicGasFiller};
 
 pub mod foundry;
 pub use foundry::{
